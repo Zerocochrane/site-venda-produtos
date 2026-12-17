@@ -2,6 +2,8 @@
 
 **Hosting: Oracle Cloud Infrastructure (OCI), São Paulo region (`sa-saopaulo-1`).** Chosen in December 2026 after comparing OCI, Azure and AWS (section 10.4). This closes the hosting decision in issue #27.
 
+**Automated setup:** [`infra/oci/setup.sh`](../infra/oci/README.md) creates everything in this section (network, NSG, VM, data volume, reserved IP, buckets, IAM, Bastion, registry, alarms, budget) and the VM's first boot installs Docker, opens the OS firewall, mounts the data volume and brings up HTTPS with a maintenance page. `infra/oci/server/deploy.sh` puts each app version online.
+
 ## 10.1 Environments
 
 | Environment | Purpose | Where | Data | Payments |
@@ -23,7 +25,7 @@
 | Fallback shape | **VM.Standard.E5.Flex** (AMD): 2 OCPUs (4 vCPUs), 16 GB RAM, if Ampere capacity is unavailable ("Out of capacity" errors are common for Ampere in São Paulo). |
 | Operating system | Ubuntu 24.04 LTS (arm64) |
 | Boot volume | 50 GB |
-| Data volume | 100 GB block volume, **Balanced** performance (10 VPUs/GB), mounted at `/var/lib/postgresql`, for the database only |
+| Data volume | 100 GB block volume, **Balanced** performance (10 VPUs/GB), mounted at `/srv/data` (PostgreSQL data + local backup copies) |
 | Object Storage | Bucket `prohospital-media` (product, news and banner pictures, served through the CDN) and bucket `prohospital-backups` (database dumps, private, with retention rules) |
 | Account type | Start on Free Tier; **switch to Pay As You Go before launch**. It keeps all free amounts, gives easier access to Ampere capacity and avoids Oracle reclaiming "idle" Always Free instances (a policy that applies to Free Tier accounts). |
 
@@ -31,15 +33,15 @@ Everything in the stack runs on ARM64: Node.js 20, PostgreSQL 16, Prisma 7, `sha
 
 ### What runs on the VM
 
-All services run with **Docker Compose** (`docker-compose.prod.yml`):
+All services run with **Docker Compose** ([`infra/oci/server/docker-compose.prod.yml`](../infra/oci/server/docker-compose.prod.yml)):
 
 | Container | Image | Memory budget | Notes |
 |---|---|---:|---|
 | `caddy` | caddy:2 | ~50 MB | HTTPS (automatic Let's Encrypt certificates), reverse proxy, gzip/brotli |
 | `web` | app image | ~500 MB | React SSR server for the store pages + static assets |
-| `api` (×2 replicas) | app image | ~500 MB each | Express API; one replica runs the scheduled jobs (PostgreSQL advisory lock) |
+| `api1`, `api2` | app image | ~500 MB each | Express API, two copies so deploys restart one at a time; only `api1` runs the scheduled jobs (also guarded by a PostgreSQL advisory lock) |
 | `postgres` | postgres:16 | ~3–4 GB | Data on the block volume; `shared_buffers=2GB`, `effective_cache_size=6GB` |
-| `backup` | small cron image | ~50 MB | Nightly `pg_dump` → Object Storage (10.6) |
+| backup (host) | systemd timer | — | Nightly `pg_dump` → Object Storage (10.7) |
 | — | — | **~5.5 GB used of 12 GB** | Headroom for traffic peaks (Black Friday) and the OS page cache |
 
 ### Network and access
@@ -161,9 +163,9 @@ PostgreSQL runs on the VM (not a managed database), so backups are our responsib
 
 | What | How | Kept |
 |---|---|---|
-| Database (logical) | Nightly `pg_dump -Fc` by the `backup` container → bucket `prohospital-backups` (Object Storage lifecycle rule deletes old files) | 30 daily + 12 weekly |
+| Database (logical) | Nightly `pg_dump -Fc` (systemd timer, 03:15 BRT, [`backup.sh`](../infra/oci/server/backup.sh)) → bucket `prohospital-backups`; lifecycle rules delete `daily/` after 35 days and `weekly/` (Sundays) after 120 days; last 7 days also kept on the VM | ~35 daily + ~17 weekly |
 | Database (point-in-time, optional) | WAL archiving with `wal-g` or `pgBackRest` to Object Storage | 7 days |
-| Data volume | OCI block volume backup policy (weekly full; Always Free includes 5 volume backups) | 5 backups |
+| Data volume | Oracle-defined `silver` block volume backup policy (weekly incremental), assigned by `setup.sh`; Always Free includes 5 volume backups | per policy |
 | Images | Object Storage versioning on `prohospital-media` | 30 days for deleted files |
 | VM configuration | Everything in the repository (Compose files, Caddyfile, setup script) | Git |
 | Restore test | Restore the last dump into staging | Monthly |
@@ -182,7 +184,7 @@ Targets: **RPO** ≤ 24 h with nightly dumps (≤ 5 min with WAL archiving), **R
 | Payment webhooks | API logs + Sentry | Any `payment_events.error` or signature failure |
 | Pix / card failures | Daily job | > 30% refused in 1 h |
 | Jobs | Heartbeat table + check | A job hasn't run for 3× its interval |
-| Backups | Backup container | Dump failed or missing for 24 h |
+| Backups | `journalctl -u prohospital-backup` + uptime check on the latest object | Dump failed or missing for 24 h |
 | Logs | Docker logs shipped to OCI Logging (10 GB/month free) | Searchable for 30 days |
 
 ## 10.9 Maintenance routine (from the proposal)

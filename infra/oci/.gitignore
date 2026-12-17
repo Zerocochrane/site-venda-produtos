@@ -1,0 +1,3 @@
+# Local configuration (OCIDs, e-mails) and the state written by setup.sh
+config.env
+.state.env

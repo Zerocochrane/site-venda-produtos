@@ -1,0 +1,109 @@
+# Production stack on the OCI VM (/opt/prohospital).
+#   docker compose -f docker-compose.prod.yml up -d caddy postgres   # always on
+#   bin/deploy.sh <tag>                                              # app services
+# Values come from /opt/prohospital/.env (generated on first boot).
+name: prohospital
+
+x-api: &api
+  image: ${REGISTRY:?}/api:${APP_TAG:-latest}
+  profiles: [app]
+  restart: unless-stopped
+  env_file: .env
+  depends_on:
+    postgres:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+  mem_limit: 768m
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?}
+      ACME_EMAIL: ${ACME_EMAIL:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./maintenance:/srv/maintenance:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 256m
+
+  web:
+    image: ${REGISTRY:?}/web:${APP_TAG:-latest}
+    profiles: [app]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PORT: "3000"
+      API_INTERNAL_URL: http://api1:3000
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: 768m
+
+  # Two API copies so deploys restart one at a time. Only api1 runs the
+  # scheduled jobs (they also hold a PostgreSQL advisory lock).
+  api1:
+    <<: *api
+    environment:
+      PORT: "3000"
+      RUN_JOBS: "true"
+      DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}?schema=public
+  api2:
+    <<: *api
+    environment:
+      PORT: "3000"
+      RUN_JOBS: "false"
+      DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}?schema=public
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      TZ: UTC
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=100
+      - -c
+      - wal_compression=on
+      - -c
+      - log_min_duration_statement=500
+    shm_size: 256mb
+    volumes:
+      # Block volume mounted by bootstrap.sh (never the boot disk).
+      - /srv/data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    # Not published: only reachable from the other containers.
+
+volumes:
+  caddy_data:
+  caddy_config:

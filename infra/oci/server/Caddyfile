@@ -1,0 +1,46 @@
+# Caddy: HTTPS (automatic Let's Encrypt), reverse proxy and maintenance page.
+# DOMAIN and ACME_EMAIL come from docker-compose (see .env).
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# API: two copies, health-checked; requests retry on the other copy while
+	# one restarts during a deploy.
+	handle /api/* {
+		reverse_proxy api1:3000 api2:3000 {
+			lb_policy round_robin
+			lb_try_duration 10s
+			health_uri /api/health
+			health_interval 10s
+			fail_duration 30s
+		}
+	}
+
+	# Store pages (React SSR) and static assets.
+	handle {
+		reverse_proxy web:3000 {
+			lb_try_duration 10s
+		}
+	}
+
+	# App not deployed yet, or restarting: show the maintenance page.
+	handle_errors {
+		@unavailable expression `{err.status_code} >= 502 && {err.status_code} <= 504`
+		handle @unavailable {
+			root * /srv/maintenance
+			rewrite * /index.html
+			header Cache-Control "no-store"
+			file_server
+		}
+	}
+}

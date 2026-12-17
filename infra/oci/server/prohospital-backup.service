@@ -1,0 +1,8 @@
+[Unit]
+Description=Prohospital PostgreSQL backup to OCI Object Storage
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/prohospital/bin/backup.sh
